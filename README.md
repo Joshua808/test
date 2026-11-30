@@ -54,4 +54,4 @@ The script can't read the game screen, so it doesn't know your balance or whethe
 
 If the site needs a login, run once with `--profile ./profile`, log in manually in the window that opens, and reuse the same `--profile` next time.
 
-`test-page.html` is a local page with a fake spin button for trying the script out (`npm test`).
+`npm test` runs the regression tests in `test/` (they use the local pages there, not a real site).

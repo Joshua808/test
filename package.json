@@ -5,7 +5,7 @@
   "main": "spin.js",
   "scripts": {
     "spin": "node spin.js",
-    "test": "node spin.js --url file://$PWD/test-page.html --count 5 --delay 100 --headless"
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "playwright": "^1.48.0"
