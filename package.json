@@ -1,0 +1,13 @@
+{
+  "name": "auto-spin",
+  "version": "1.0.0",
+  "description": "Open a site and click its spin button repeatedly",
+  "main": "spin.js",
+  "scripts": {
+    "spin": "node spin.js",
+    "test": "node spin.js --url file://$PWD/test-page.html --count 5 --delay 100 --headless"
+  },
+  "dependencies": {
+    "playwright": "^1.48.0"
+  }
+}
