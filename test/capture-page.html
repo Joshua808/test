@@ -1,0 +1,6 @@
+<!doctype html>
+<title>capture test</title>
+<button id="f" onclick="fetch('/api/wager/price',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({legs:['a','b']})})">fetch</button>
+<button id="x" onclick="var x=new XMLHttpRequest();x.open('POST','/api/other');x.send(JSON.stringify({legs:['c']}))">xhr</button>
+<button id="g" onclick="fetch('/api/unrelated')">get</button>
+<button id="s" onclick="fetch('/api/sgp/events/1')">get sgp</button>

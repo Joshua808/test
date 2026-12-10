@@ -55,3 +55,13 @@ The script can't read the game screen, so it doesn't know your balance or whethe
 If the site needs a login, run once with `--profile ./profile`, log in manually in the window that opens, and reuse the same `--profile` next time.
 
 `npm test` runs the regression tests in `test/` (they use the local pages there, not a real site).
+
+## DraftKings SGP capture (`dk-sgp-capture.user.js`)
+
+Saves the prices DraftKings shows while you build same game parlays by hand. It runs inside your own browser tab, sends no requests and clicks nothing: it only records the replies to what you do.
+
+1. Install it in Tampermonkey or Violentmonkey (new script, paste the file), or paste the whole file into DevTools > Console on the DraftKings page. Pasting into the console has to be redone after every page reload.
+2. Build parlays as usual. A box in the bottom-right counts captured replies.
+3. Click **Download JSON**. **Clear** empties the list.
+
+The file is the raw request and reply for each capture (`time`, `url`, `method`, `status`, `request`, `response`), not yet a tidy legs-and-price list.
