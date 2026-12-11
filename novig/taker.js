@@ -20,7 +20,10 @@
 // IOC (or FOK) buy that only matches resting orders — it never leaves an order on the book.
 // On production it refuses to send unless you add --yes.
 
-const { NovigClient, NovigError, toMilli, fromMilli, gridFloor, onGrid } = require('./client');
+const { NovigClient, NovigError, toMilli, fromMilli, maxPriceMilli, onGrid } = require('./client');
+
+// The REST book shows at most 20 price levels per outcome (its default and maximum).
+const BOOK_DEPTH = 20;
 
 function parseArgs(argv) {
   const args = { _: [] };
@@ -28,7 +31,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) { args._.push(a); continue; }
     const name = a.slice(2);
-    if (['dry-run', 'yes', 'json'].includes(name)) { args[name] = true; continue; }
+    if (['dry-run', 'yes', 'json', 'help'].includes(name)) { args[name] = true; continue; }
     if (i + 1 >= argv.length) throw new Error(`${a} needs a value`);
     args[name] = argv[++i];
   }
@@ -58,7 +61,10 @@ function takeLevels(book, market, outcomeId) {
     const buyAt = 1000 - toMilli(o.price);
     levels.set(buyAt, (levels.get(buyAt) || 0) + o.qty);
   }
-  return [...levels.entries()].sort((a, b) => a[0] - b[0]).map(([milli, qty]) => ({ milli, qty }));
+  const out = [...levels.entries()].sort((a, b) => a[0] - b[0]).map(([milli, qty]) => ({ milli, qty }));
+  // At the depth limit, more offers may sit beyond the last level shown.
+  out.truncated = out.length >= BOOK_DEPTH;
+  return out;
 }
 
 // Walk the levels up to maxMilli and qty. Returns what would fill and its average price.
@@ -107,13 +113,13 @@ async function take(client, args) {
   if (!Number.isInteger(qty) || qty < 1) throw new Error('--qty must be a whole number ≥ 1');
   const tif = (args.tif || 'IOC').toUpperCase();
   if (!['IOC', 'FOK'].includes(tif)) throw new Error('--tif must be IOC or FOK (a taker never rests on the book)');
-  const maxMilli = gridFloor(toMilli(args['max-price']));
+  const maxMilli = maxPriceMilli(args['max-price']);
   if (maxMilli < 1) throw new Error('--max-price is below the lowest price on the grid (0.001)');
 
   const market = await client.market(args.market);
   if (market.status !== 'OPEN') throw new Error(`Market is ${market.status}`);
   const outcome = resolveOutcome(market, args.outcome);
-  const book = await client.book(market.marketId);
+  const book = await client.book(market.marketId, BOOK_DEPTH);
   const levels = takeLevels(book, market, outcome.outcomeId);
   const plan = planTake(levels, qty, maxMilli);
 
@@ -121,14 +127,17 @@ async function take(client, args) {
   console.log(`Buying ${outcome.side} (${outcome.name}) — want ${qty} @ ≤ ${fromMilli(maxMilli)}`);
   console.log(`Offers: ${levels.slice(0, 5).map(l => `${fromMilli(l.milli)} x${l.qty}`).join(', ') || 'none'}`);
 
+  // If every level shown is under the max and the book was cut off, more may be available beyond it.
+  const maybeMore = levels.truncated && plan.filled < qty && levels[levels.length - 1].milli <= maxMilli;
   if (!plan.filled) { console.log('Nothing offered at or under your max price. No order sent.'); return; }
-  if (tif === 'FOK' && plan.filled < qty) {
+  if (tif === 'FOK' && plan.filled < qty && !maybeMore) {
     console.log(`Only ${plan.filled} available under your max — a FOK would be killed. No order sent.`);
     return;
   }
   const fee = feeEstimate(market, plan.filled, plan.avgMilli);
   const cost = (plan.filled * plan.avgMilli) / 1000 * 0.01;
-  console.log(`Book says: ${plan.filled} @ avg ${(plan.avgMilli / 1000).toFixed(4)} ≈ $${cost.toFixed(5)} + est. fee $${fee.toFixed(5)}`);
+  if (maybeMore) console.log(`The book only shows ${BOOK_DEPTH} price levels; at least ${plan.filled} are available under your max.`);
+  console.log(`Book says: ${maybeMore ? 'at least ' : ''}${plan.filled} @ avg ${(plan.avgMilli / 1000).toFixed(4)} ≈ $${cost.toFixed(5)} + est. fee $${fee.toFixed(5)}`);
 
   // Limit at our max: the engine fills at the resting prices, which can only be better.
   const order = { outcomeId: outcome.outcomeId, price: fromMilli(maxMilli), qty, tif };
@@ -138,16 +147,40 @@ async function take(client, args) {
     return;
   }
 
-  const placed = await client.placeOrder(order);
+  let placed;
+  try {
+    placed = await client.placeOrder(order);
+  } catch (err) {
+    // No HTTP answer means we can't tell whether the exchange got the order. Resending could double it.
+    if (!(err instanceof NovigError)) {
+      throw new Error(`${err.message} — the order may have been placed. Check "orders" and "fills" before trying again.`);
+    }
+    throw err;
+  }
   console.log(`Sent ${tif}: orderId ${placed.orderId}`);
 
-  // 201 only means queued. Fills show up shortly after; the read replica can lag a moment.
-  let fills = [];
-  for (let i = 0; i < 6 && !fills.length; i++) {
-    await new Promise(r => setTimeout(r, 400 * (i + 1)));
-    fills = pageItems(await client.fills({ order: placed.orderId }));
+  // 201 only means queued: the engine can still reject it. Wait for the order to finish
+  // (IOC/FOK never rest, so it ends FILLED, CANCELED or REJECTED), then read its fills.
+  // GET /v3/orders/{id} can 404 for a moment until the read replica catches up.
+  let status = null;
+  for (let i = 0; i < 8; i++) {
+    await new Promise(r => setTimeout(r, 250 * (i + 1)));
+    try {
+      const o = await client.order(placed.orderId);
+      status = o.status;
+      if (!['PENDING', 'OPEN'].includes(status)) break;
+    } catch (err) {
+      if (!(err instanceof NovigError && err.status === 404)) throw err;
+    }
   }
-  if (!fills.length) { console.log('No fills seen (yet). Check with: node novig/taker.js fills'); return; }
+  if (status === 'REJECTED') { console.log('The exchange REJECTED the order. Nothing filled.'); return; }
+  if (!status || status === 'PENDING' || status === 'OPEN') {
+    console.log(`Order status is ${status || 'not visible yet'}. Check with: node novig/taker.js fills`);
+    return;
+  }
+
+  const fills = pageItems(await client.fills({ order: placed.orderId }));
+  if (!fills.length) { console.log(`Order ${status}: nothing filled.`); return; }
   const got = fills.reduce((s, f) => s + f.qty, 0);
   const paid = fills.reduce((s, f) => s + Number(f.cost), 0);
   const fees = fills.reduce((s, f) => s + Number(f.fee || 0), 0);
@@ -158,6 +191,9 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0];
   if (!cmd || cmd === 'help' || args.help) { console.log(usage()); return; }
+
+  const needsId = { cancel: 'an order id', book: 'a market id' };
+  if (needsId[cmd] && !args._[1]) throw new Error(`"${cmd}" needs ${needsId[cmd]}: node novig/taker.js ${cmd} <id>`);
 
   const client = NovigClient.fromEnv();
   const skew = await client.syncClock();
@@ -206,4 +242,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { takeLevels, planTake, feeEstimate, resolveOutcome, pageItems, onGrid };
+module.exports = { takeLevels, planTake, feeEstimate, resolveOutcome, pageItems, onGrid, BOOK_DEPTH };

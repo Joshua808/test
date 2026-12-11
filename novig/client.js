@@ -29,7 +29,11 @@ function encodePart(str) {
 
 // Decode %XX sequences as UTF-8. A bare "+" stays a literal "+".
 function decodePart(str) {
-  return decodeURIComponent(str);
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    throw new Error(`Query part "${str}" has a malformed percent-escape. Write a literal % as %25.`);
+  }
 }
 
 function canonicalQuery(rawQuery) {
@@ -56,11 +60,19 @@ function stringToSign({ timestamp, method, path, query = '', body = '' }) {
 
 // Ed25519 signs the string directly; P-256 is ECDSA with SHA-256, DER-encoded (Node's default).
 function signString(str, privateKey) {
-  const key = typeof privateKey === 'string' || Buffer.isBuffer(privateKey) ? crypto.createPrivateKey(privateKey) : privateKey;
+  const key = toPrivateKey(privateKey);
   const type = key.asymmetricKeyType;
   if (type === 'ed25519') return crypto.sign(null, Buffer.from(str, 'utf8'), key).toString('base64');
   if (type === 'ec') return crypto.sign('sha256', Buffer.from(str, 'utf8'), key).toString('base64');
   throw new Error(`Unsupported key type "${type}". Novig keys are Ed25519 or P-256.`);
+}
+
+// Accept a KeyObject or PEM text. PEMs pasted into .env files often carry literal "\n"
+// sequences in place of line breaks, which OpenSSL can't parse, so turn those back into newlines.
+function toPrivateKey(key) {
+  if (key instanceof crypto.KeyObject) return key;
+  if (typeof key === 'string') key = key.replace(/\\n/g, '\n');
+  return crypto.createPrivateKey(key);
 }
 
 // ---------- client ----------
@@ -73,6 +85,7 @@ class NovigError extends Error {
     this.status = status;
     this.code = code;
     this.body = body;
+    this.serverDate = null; // the response's Date header, as Unix ms, when present
   }
 }
 
@@ -82,7 +95,7 @@ class NovigClient {
     if (!keyId) throw new Error('keyId is required');
     if (!privateKey) throw new Error('privateKey is required');
     this.keyId = keyId;
-    this.key = crypto.createPrivateKey(privateKey);
+    this.key = toPrivateKey(privateKey);
     this.host = (HOSTS[host] || host).replace(/\/+$/, '');
     this.fetch = fetchImpl;
     this.clockOffsetMs = clockOffsetMs;
@@ -97,10 +110,22 @@ class NovigClient {
   }
 
   // Measure our clock against the server's (requests must be within ±30 s).
+  // /v3/time itself checks the timestamp, so when our clock is too far off it answers 401.
+  // Then take a rough offset from the response's Date header (1 s resolution) and ask again.
   async syncClock() {
-    const { ts } = await this.request('GET', '/v3/time');
-    this.clockOffsetMs = ts - Date.now();
-    return this.clockOffsetMs;
+    const ask = async () => {
+      const sent = Date.now();
+      const { ts } = await this.request('GET', '/v3/time');
+      this.clockOffsetMs = ts - Math.round((sent + Date.now()) / 2);
+      return this.clockOffsetMs;
+    };
+    try {
+      return await ask();
+    } catch (err) {
+      if (!(err instanceof NovigError) || err.status !== 401 || !/timestamp/i.test(err.message) || !err.serverDate) throw err;
+      this.clockOffsetMs = err.serverDate - Date.now();
+      return ask();
+    }
   }
 
   // query: string ("a=1&b=2") or object ({ a: 1, b: [2, 3] }); body: object (sent as JSON) or string.
@@ -134,7 +159,10 @@ class NovigClient {
         await new Promise(r => setTimeout(r, wait));
         continue;
       }
-      throw new NovigError(res.status, data, method, path);
+      const err = new NovigError(res.status, data, method, path);
+      const date = Date.parse(res.headers.get('date') || '');
+      if (Number.isFinite(date)) err.serverDate = date;
+      throw err;
     }
   }
 
@@ -192,6 +220,14 @@ function onGrid(m) {
   return m >= 950 && m <= 999;
 }
 
+// A user's max price in thousandths, cut DOWN (0.6699 -> 669, never 670), then onto the grid.
+// Works on the decimal text, so float error can never round it up.
+function maxPriceMilli(price) {
+  const m = /^(\d*)(?:\.(\d*))?$/.exec(String(price).trim());
+  if (!m || (m[1] === '' && !m[2])) throw new Error(`Bad price "${price}"`);
+  return gridFloor(Number(m[1] || 0) * 1000 + Number((m[2] || '').padEnd(3, '0').slice(0, 3)));
+}
+
 // Round a price (in thousandths) down onto the grid — a buy limit never gets worse by rounding down.
 function gridFloor(m) {
   if (m > 999) m = 999;
@@ -202,5 +238,5 @@ function gridFloor(m) {
 module.exports = {
   HOSTS, NovigClient, NovigError,
   canonicalQuery, stringToSign, signString, sha256Hex, buildQuery,
-  toMilli, fromMilli, onGrid, gridFloor,
+  toMilli, fromMilli, onGrid, gridFloor, maxPriceMilli,
 };
