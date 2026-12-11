@@ -5,9 +5,13 @@
   "main": "spin.js",
   "scripts": {
     "spin": "node spin.js",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "novig": "node novig/taker.js"
   },
   "dependencies": {
     "playwright": "^1.48.0"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }
